@@ -1,7 +1,6 @@
 
 import logging
 import re
-import aiosqlite
 from html import escape
 
 from aiogram import Router, F

@@ -8,7 +8,7 @@ from aiogram.enums import ParseMode
 
 from app.config import BOT_TOKEN, PROXY_URL
 
-from app.database.db import init_db
+from app.database.db import init_db, close_db
 
 from app.handlers import (
     start,
@@ -76,4 +76,8 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+        await close_db()
