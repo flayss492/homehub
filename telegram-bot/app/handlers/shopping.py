@@ -11,7 +11,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError
 )
 
-from app.config import ALLOWED_USERS, DB_PATH
+from app.config import ALLOWED_USERS
 
 from app.states.shopping import ShoppingState
 from app.keyboards.main import get_main_keyboard

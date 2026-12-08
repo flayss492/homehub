@@ -10,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery, FSInputFile
 from aiogram.exceptions import TelegramBadRequest
 
-from app.config import DB_PATH
+from app.config import DISCOUNT_CARDS_DIR
 from app.states.discount_cards import DiscountCardState
 from app.database.discount_queries import (
     get_discount_cards,
@@ -22,7 +22,7 @@ from app.keyboards.discount_cards import get_discount_cards_keyboard
 
 router = Router()
 
-CARDS_DIR = Path(DB_PATH).parent / "discount_cards"
+CARDS_DIR = DISCOUNT_CARDS_DIR
 
 
 @router.message(Command("add_discount_card"))
@@ -99,7 +99,7 @@ async def discount_card_photo_handler(
         # Если для этого магазина уже была карта,
         # удаляем старый файл после успешного сохранения новой записи.
         if old_path and old_path != relative_path:
-            old_file = Path(DB_PATH).parent / old_path
+            old_file = DISCOUNT_CARDS_DIR.parent / old_path
             try:
                 old_file.unlink(missing_ok=True)
             except OSError:
@@ -165,7 +165,7 @@ async def discount_card_view_handler(callback: CallbackQuery):
         return
 
     shop_name, relative_path = card
-    photo_path = Path(DB_PATH).parent / relative_path
+    photo_path = DISCOUNT_CARDS_DIR.parent / relative_path
 
     if not photo_path.is_file():
         await callback.answer(
