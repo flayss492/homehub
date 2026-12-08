@@ -1,3 +1,4 @@
+
 import asyncio
 import logging
 
@@ -7,7 +8,6 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
 from app.config import BOT_TOKEN, PROXY_URL
-
 from app.database.db import init_db, close_db
 
 from app.handlers import (
@@ -31,10 +31,8 @@ async def main():
         format="%(asctime)s | %(levelname)s | %(message)s"
     )
 
-    # SOCKS5 session
-    session = AiohttpSession(
-        proxy=PROXY_URL
-    )
+    session = AiohttpSession(proxy=PROXY_URL)
+
     if PROXY_URL:
         session._connector_init["ssl"] = False
 
@@ -48,11 +46,9 @@ async def main():
 
     dp = Dispatcher()
 
-    # Проверка доступа
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
 
-    # Регистрация роутеров
     dp.include_router(start.router)
     dp.include_router(expenses.router)
     dp.include_router(reports.router)
@@ -60,24 +56,24 @@ async def main():
     dp.include_router(shopping.router)
     dp.include_router(discount_cards.router)
 
-    # Инициализация БД
-    await init_db()
-
-    logging.info("Bot started")
-    logging.info(
-        "Proxy: %s",
-        "enabled" if PROXY_URL else "disabled"
-    )
-
     try:
+        await init_db()
+
+        logging.info("Bot started")
+        logging.info(
+            "Proxy: %s",
+            "enabled" if PROXY_URL else "disabled"
+        )
+
         await dp.start_polling(bot)
+
     finally:
         await bot.session.close()
+        await close_db()
 
 
 if __name__ == "__main__":
     try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
-        await close_db()
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
