@@ -1,10 +1,11 @@
 """Backups of HomeHub's data, and restoring one.
 
-A backup is a zip in data/backups/. It always holds data/app.db and data/secret_key
-("database & settings") and can add uploads/, pdfs/, media/ and config.yml, plus a
-manifest.json that describes it. The database is copied with SQLite's backup API, so the
-copy is consistent even while the app is writing to it. Everything is written to files on
-disk, never held in memory. The web page and ``flask backup`` / ``flask restore`` share this code.
+A backup is a zip in data/backups/. It always holds a PostgreSQL dump
+(data/database.dump) and data/secret_key ("database & settings") and can add
+uploads/, pdfs/, media/ and config.yml, plus a manifest.json that describes it.
+The dump is made with pg_dump so it is consistent. Everything is written to
+files on disk, never held in memory. The web page and ``flask backup`` /
+``flask restore`` share this code.
 """
 import json
 import logging
@@ -12,7 +13,7 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,16 +21,18 @@ import zipfile
 from datetime import datetime, timezone
 
 import yaml
+from sqlalchemy import create_engine, text
 
 from . import config as config_module
+from .database_config import build_database_uri, pg_environ
 
 log = logging.getLogger(__name__)
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 MANIFEST_NAME = 'manifest.json'
-FORMAT_VERSION = 1
-DB_ENTRY = 'data/app.db'
+FORMAT_VERSION = 2
+DB_ENTRY = 'data/database.dump'
 SECRET_KEY_ENTRY = 'data/secret_key'
 CONFIG_ENTRY = 'config/config.yml'
 FOLDERS = ('uploads', 'pdfs', 'media')
@@ -37,9 +40,8 @@ FOLDERS = ('uploads', 'pdfs', 'media')
 PARTS = ('database',) + FOLDERS + ('config',)
 DEFAULT_PARTS = ('database', 'uploads', 'pdfs', 'config')
 CONFIG_FROM_BACKUP = 'config-from-backup.yml'
-# Tables every HomeHub database has had; a zip without them is not a HomeHub backup
+# Tables every HomeHub database has had; a dump without them is not a HomeHub backup
 REQUIRED_TABLES = {'note', 'shopping_item', 'chore'}
-SQLITE_HEADER = b'SQLite format 3\x00'
 # "C:evil.txt" names a drive on Windows
 _DRIVE_RE = re.compile(r'^[A-Za-z]:')
 _BACKUP_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$')
@@ -70,7 +72,6 @@ def paths(base_dir: str | None = None) -> dict:
     return {
         'base': base,
         'data': data,
-        'db': os.path.join(data, 'app.db'),
         'secret_key': os.path.join(data, 'secret_key'),
         'backups': os.path.join(data, 'backups'),
         # Backups uploaded for a restore wait here, outside the list, until restored or cancelled
@@ -127,12 +128,51 @@ def _file_size(path: str) -> int:
         return 0
 
 
+def _pg_tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise BackupError(
+            f'{name} was not found on PATH. Install the PostgreSQL client tools to make or restore backups.',
+            'invalid',
+        )
+    return path
+
+
+def _database_reachable() -> bool:
+    """True when the configured PostgreSQL database answers and has the core tables."""
+    try:
+        engine = create_engine(build_database_uri())
+        with engine.connect() as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema()"
+                ))
+            }
+        engine.dispose()
+    except Exception:
+        return False
+    return REQUIRED_TABLES.issubset(tables)
+
+
+def _database_size_bytes() -> int:
+    try:
+        engine = create_engine(build_database_uri())
+        with engine.connect() as conn:
+            size = conn.execute(text('SELECT pg_database_size(current_database())')).scalar() or 0
+        engine.dispose()
+        return int(size)
+    except Exception:
+        return 0
+
+
 def part_sizes(base_dir: str | None = None) -> dict:
     """Bytes each part would add to a backup, before compression."""
     p = paths(base_dir)
     skip = {p['backups']}
     sizes = {
-        'database': _file_size(p['db']) + _file_size(p['secret_key']),
+        'database': _database_size_bytes() + _file_size(p['secret_key']),
         'config': _file_size(p['config']),
     }
     for folder in FOLDERS:
@@ -145,16 +185,53 @@ def _normalise_parts(parts) -> list:
     return [part for part in PARTS if part in chosen]
 
 
-def _copy_database(src: str, dst: str) -> None:
-    source = sqlite3.connect(src)
+def _dump_database(dst: str) -> None:
+    """Write a custom-format PostgreSQL dump to ``dst``."""
+    pg_dump = _pg_tool('pg_dump')
+    env = pg_environ()
     try:
-        target = sqlite3.connect(dst)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-    finally:
-        source.close()
+        result = subprocess.run(
+            [pg_dump, '--format=custom', '--no-owner', '--no-acl', '--file', dst],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise BackupError(f'Could not run pg_dump: {exc}') from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or '').strip() or f'exit {result.returncode}'
+        raise BackupError(f'pg_dump failed: {detail}')
+
+
+def _restore_database(src: str) -> None:
+    """Replace the live PostgreSQL database contents with the dump at ``src``."""
+    pg_restore = _pg_tool('pg_restore')
+    env = pg_environ()
+    try:
+        result = subprocess.run(
+            [
+                pg_restore,
+                '--clean',
+                '--if-exists',
+                '--no-owner',
+                '--no-acl',
+                '--dbname', env['PGDATABASE'],
+                src,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise BackupError(f'Could not run pg_restore: {exc}') from exc
+    # pg_restore can return 1 for non-fatal warnings; treat only hard failures as errors
+    if result.returncode not in (0, 1):
+        detail = (result.stderr or result.stdout or '').strip() or f'exit {result.returncode}'
+        raise BackupError(f'pg_restore failed: {detail}')
+    if result.returncode == 1 and result.stderr:
+        log.warning('pg_restore reported warnings: %s', result.stderr.strip())
 
 
 def create_backup(output_path: str | None = None, parts=None, base_dir: str | None = None,
@@ -165,8 +242,8 @@ def create_backup(output_path: str | None = None, parts=None, base_dir: str | No
     as bytes are written. Raises BackupError when there is no database or not enough disk space.
     """
     p = paths(base_dir)
-    if not os.path.isfile(p['db']):
-        raise BackupError(f'No database found at {p["db"]}', 'no_database')
+    if not _database_reachable():
+        raise BackupError('No PostgreSQL database is available to back up', 'no_database')
     parts = _normalise_parts(parts)
     output_path = os.path.abspath(output_path or default_output_path(base_dir, kind))
     out_dir = os.path.dirname(output_path)
@@ -174,7 +251,7 @@ def create_backup(output_path: str | None = None, parts=None, base_dir: str | No
 
     sizes = part_sizes(base_dir)
     total = sum(sizes[part] for part in parts)
-    # Room for the zip (at worst as big as its files) and the database copy
+    # Room for the zip (at worst as big as its files) and the database dump
     needed = total + sizes['database']
     free = shutil.disk_usage(out_dir).free
     if free < needed:
@@ -197,7 +274,7 @@ def create_backup(output_path: str | None = None, parts=None, base_dir: str | No
             progress(done, total)
 
     try:
-        _copy_database(p['db'], db_copy)
+        _dump_database(db_copy)
         files = []
         with zipfile.ZipFile(part_path, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             add(zf, db_copy, DB_ENTRY)
@@ -247,7 +324,7 @@ def _safe_entry_parts(name: str) -> list:
 def _entry_part(parts: list) -> str | None:
     """Which backup part a zip entry belongs to, or None when it does not belong in a backup."""
     joined = '/'.join(parts)
-    if joined in (DB_ENTRY, SECRET_KEY_ENTRY):
+    if joined in (DB_ENTRY, SECRET_KEY_ENTRY, 'data/app.db'):
         return 'database'
     if joined == CONFIG_ENTRY:
         return 'config'
@@ -259,22 +336,41 @@ def _entry_part(parts: list) -> str | None:
 
 
 def _check_database(path: str) -> None:
+    """Confirm ``path`` is a readable PostgreSQL custom dump that names the core tables."""
+    # Reject leftover SQLite backups from older HomeHub versions
     with open(path, 'rb') as f:
-        if f.read(len(SQLITE_HEADER)) != SQLITE_HEADER:
-            raise BackupError('data/app.db in the backup is not a SQLite database')
+        header = f.read(16)
+    if header.startswith(b'SQLite format 3'):
+        raise BackupError(
+            'This backup holds a SQLite database from an older HomeHub version and cannot be restored'
+        )
+    pg_restore = _pg_tool('pg_restore')
     try:
-        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
-        try:
-            if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                raise BackupError('data/app.db in the backup is damaged')
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        raise BackupError(f'data/app.db in the backup cannot be read: {exc}')
-    missing = REQUIRED_TABLES - tables
+        result = subprocess.run(
+            [pg_restore, '--list', path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise BackupError(f'Could not run pg_restore: {exc}') from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or '').strip() or f'exit {result.returncode}'
+        raise BackupError(f'data/database.dump in the backup cannot be read: {detail}')
+    listing = result.stdout or ''
+    missing = {table for table in REQUIRED_TABLES if f'TABLE DATA public {table} ' not in listing
+               and f'TABLE public {table} ' not in listing}
+    # TOC lines look like: "123; 0 456 TABLE DATA public note ..."
     if missing:
-        raise BackupError('data/app.db in the backup is missing tables: ' + ', '.join(sorted(missing)))
+        # Also accept TABLE lines without DATA (schema-only dumps still name the table)
+        still = set()
+        for table in missing:
+            if not re.search(rf'\bTABLE(?: DATA)? public {re.escape(table)}\b', listing):
+                still.add(table)
+        if still:
+            raise BackupError(
+                'data/database.dump in the backup is missing tables: ' + ', '.join(sorted(still))
+            )
 
 
 def _extract(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest_root: str) -> str:
@@ -291,6 +387,10 @@ def _extract(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest_root: str) -> str:
 
 def _named(infos: list, name: str):
     return next((i for i in infos if '/'.join(_safe_entry_parts(i.filename)) == name), None)
+
+
+def _database_entry(infos: list):
+    return _named(infos, DB_ENTRY) or _named(infos, 'data/app.db')
 
 
 def _read_zip(zf: zipfile.ZipFile) -> tuple[dict, dict]:
@@ -311,8 +411,8 @@ def _read_zip(zf: zipfile.ZipFile) -> tuple[dict, dict]:
         raise BackupError('manifest.json in the backup cannot be read')
     if not isinstance(manifest, dict) or manifest.get('app') != 'HomeHub':
         raise BackupError('manifest.json does not describe a HomeHub backup')
-    if _named(by_part.get('database', []), DB_ENTRY) is None:
-        raise BackupError('The backup has no data/app.db')
+    if _database_entry(by_part.get('database', [])) is None:
+        raise BackupError('The backup has no data/database.dump')
     # The folders a backup was asked to hold, even when one of them was empty
     listed = manifest.get('parts') or manifest.get('folders') or []
     present = set(by_part) | {p for p in listed if p in PARTS}
@@ -366,8 +466,10 @@ def validate_backup(zip_path: str, staging_dir: str | None = None, parts=None, p
         root = staging_dir or tempfile.mkdtemp(prefix='homehub-restore-')
         try:
             # The database is always checked, even when it is not being restored
-            _extract(zf, _named(by_part['database'], DB_ENTRY), root)
-            _check_database(os.path.join(root, 'data', 'app.db'))
+            db_info = _database_entry(by_part['database'])
+            _extract(zf, db_info, root)
+            dump_name = '/'.join(_safe_entry_parts(db_info.filename))
+            _check_database(os.path.join(root, *dump_name.split('/')))
             if not own_staging:
                 infos = [i for part in wanted for i in by_part.get(part, [])]
                 total = sum(i.file_size for i in infos)
@@ -405,9 +507,8 @@ def restore_backup(zip_path: str, base_dir: str | None = None, parts=None, safet
 
     ``parts`` picks what to restore (default: everything in the zip). The zip is checked and
     unpacked before anything is touched, and the parts about to be replaced are backed up first.
-    The database is written through SQLite's backup API, so a running app never sees a half-copied
-    file. config.yml is never overwritten (it is mounted read-only): the backup's copy is saved as
-    data/config-from-backup.yml for the owner to look at.
+    The database is restored with pg_restore. config.yml is never overwritten (it is mounted
+    read-only): the backup's copy is saved as data/config-from-backup.yml for the owner to look at.
     """
     p = paths(base_dir)
     os.makedirs(p['data'], exist_ok=True)
@@ -419,7 +520,7 @@ def restore_backup(zip_path: str, base_dir: str | None = None, parts=None, safet
             raise BackupError('Nothing selected to restore', 'nothing_selected')
         replaced = [part for part in chosen if part in FOLDERS]
         safety_path = None
-        if safety_backup and os.path.isfile(p['db']):
+        if safety_backup and _database_reachable():
             safety_path = create_backup(parts=['database'] + replaced, base_dir=base_dir, kind='safety')
             # The backup being restored is kept even when it is an old safety backup itself
             prune_safety_backups(base_dir, spare=zip_path)
@@ -427,7 +528,11 @@ def restore_backup(zip_path: str, base_dir: str | None = None, parts=None, safet
         restored = []
         config_path = None
         if 'database' in chosen:
-            _copy_database(os.path.join(staging, 'data', 'app.db'), p['db'])
+            dump_path = os.path.join(staging, 'data', 'database.dump')
+            if not os.path.isfile(dump_path):
+                # Older zips used data/app.db; _check_database already rejected SQLite ones
+                dump_path = os.path.join(staging, 'data', 'app.db')
+            _restore_database(dump_path)
             restored.append(DB_ENTRY)
             if manifest['has_secret_key']:
                 shutil.copyfile(os.path.join(staging, 'data', 'secret_key'), p['secret_key'])

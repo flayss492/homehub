@@ -10,27 +10,6 @@ from datetime import datetime, timezone
 db = SQLAlchemy()
 
 
-_JOURNAL_MODES = {'WAL', 'DELETE', 'TRUNCATE', 'PERSIST'}
-
-
-def _tune_sqlite(dbapi_connection, _connection_record):
-    """WAL lets readers carry on while one request writes; the timeout waits for a lock instead of failing.
-
-    SQLITE_JOURNAL_MODE=DELETE goes back to the old mode, for a data folder on a network share.
-    """
-    mode = (os.environ.get('SQLITE_JOURNAL_MODE') or 'WAL').strip().upper()
-    if mode not in _JOURNAL_MODES:
-        mode = 'WAL'
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute(f'PRAGMA journal_mode={mode}')
-        cursor.execute('PRAGMA busy_timeout=5000')
-    except Exception:
-        logging.getLogger(__name__).warning('Could not switch SQLite to WAL mode; carrying on without it')
-    finally:
-        cursor.close()
-
-
 def _load_or_create_secret_key(data_dir: str) -> str:
     path = os.path.join(data_dir, 'secret_key')
     try:
@@ -74,9 +53,12 @@ def create_app(test_config: dict | None = None):
     os.makedirs(media_dir, exist_ok=True)
     os.makedirs(pdfs_dir, exist_ok=True)
 
-    # SQLite DB file at an absolute path to avoid driver path issues
-    db_path = os.path.join(base_dir, 'data', 'app.db')
-    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + db_path
+    # PostgreSQL from env; tests pass SQLALCHEMY_DATABASE_URI (often in-memory SQLite) explicitly
+    if test_config and test_config.get('SQLALCHEMY_DATABASE_URI'):
+        app.config['SQLALCHEMY_DATABASE_URI'] = test_config['SQLALCHEMY_DATABASE_URI']
+    else:
+        from .database_config import build_database_uri
+        app.config['SQLALCHEMY_DATABASE_URI'] = build_database_uri()
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
     # SECRET_KEY from env, else one generated once and kept in data/ so restarts don't log everyone out
     app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or _load_or_create_secret_key(data_dir)
@@ -111,15 +93,12 @@ def create_app(test_config: dict | None = None):
     # Ensure models are imported before creating tables
     with app.app_context():
         from . import models  # noqa: F401 ensures model metadata is registered
-        if db.engine.dialect.name == 'sqlite':
-            from sqlalchemy import event
-            event.listen(db.engine, 'connect', _tune_sqlite)
         db.create_all()
-        # Upgrade older SQLite files in place (adds missing columns and tables).
-        # Skipped in testing so tests never touch the real database file.
+        # Upgrade older databases in place (adds missing columns and tables).
+        # Skipped in testing so tests never touch a shared database.
         if not app.config.get('TESTING'):
             from . import migrations
-            migrations.run(db_path, pdf_dir=pdfs_dir)
+            migrations.run(db.engine, pdf_dir=pdfs_dir)
 
     from .blueprints import main_bp
     from . import undo  # noqa: F401 registers the /undo route
@@ -243,7 +222,7 @@ def create_app(test_config: dict | None = None):
             click.echo(f"config.yml was not changed. The backup's copy is in {result['config_from_backup']}; "
                        'copy over the settings you want into config.yml.')
         paths = _backup.paths()
-        if not migrations.run(paths['db'], pdf_dir=paths['pdfs']):
+        if not migrations.run(db.engine, pdf_dir=paths['pdfs']):
             click.echo('Some database upgrade steps failed; they are retried when the app starts.')
         click.echo('Restore complete. Restart HomeHub now so it picks up the restored data, '
                    'for example: docker compose restart homehub')

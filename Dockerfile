@@ -32,13 +32,15 @@ ENV SW_CACHE_VERSION=$APP_VERSION
 # Log lines reach `docker logs` as they are written
 ENV PYTHONUNBUFFERED=1
 
-# Runtime-only packages
+# Runtime-only packages (postgresql-client provides pg_dump / pg_restore for backups)
 RUN apk add --no-cache \
     ffmpeg \
     ghostscript \
     libjpeg-turbo \
     zlib \
-    libstdc++
+    libstdc++ \
+    libpq \
+    postgresql-client
 
 # Copy installed packages and their scripts (gunicorn, pybabel) from builder
 COPY --from=builder /install /usr/local
@@ -58,9 +60,9 @@ EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:5000/healthz || exit 1
 
-# One process (SQLite, in-process download threads) with threads so a slow upload or PDF job does not block everyone.
-# Keep -w 1: the lock that stops two requests generating the same recurring item (app/recurrence.py) only works
-# inside one process.
+# One process (in-process download threads and the recurrence lock) with threads so a slow upload or PDF
+# job does not block everyone. Keep -w 1: the lock that stops two requests generating the same recurring
+# item (app/recurrence.py) only works inside one process.
 # Errors and HomeHub's own messages go to the log; one line per request is off (every page loads many files).
 # To see requests too, set GUNICORN_CMD_ARGS=--access-logfile - in compose.yml (gunicorn reads it at start).
 CMD ["gunicorn", "wsgi:app", "-w", "1", "-k", "gthread", "--threads", "4", "-b", "0.0.0.0:5000", "--error-logfile", "-"]

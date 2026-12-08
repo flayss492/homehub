@@ -1,16 +1,20 @@
-"""Startup upgrades for existing SQLite databases.
+"""Startup upgrades for existing databases.
 
 There is no Alembic. ``db.create_all()`` creates missing tables, and this
-module adds columns and tables that older ``data/app.db`` files lack. Every
-step is additive and safe to run on every start. A step that fails is logged
-and skipped so the rest still run.
+module adds columns and tables that older installs lack. Every step is
+additive and safe to run on every start. A step that fails is logged and
+skipped so the rest still run.
+
+PostgreSQL is the production database. The SQLite dialect path remains only
+so tests that still open a temporary SQLite file can exercise upgrades.
 """
 import json
 import logging
 import os
 import secrets
-import sqlite3
 from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import text
 
 log = logging.getLogger(__name__)
 
@@ -84,17 +88,17 @@ TABLES = [
         token VARCHAR(32) NOT NULL UNIQUE,
         kind VARCHAR(32) NOT NULL,
         payload TEXT NOT NULL,
-        expires_at DATETIME NOT NULL
+        expires_at TIMESTAMP NOT NULL
     )""",
     # The JSON API (app/api). Older versions ignore these tables.
     """CREATE TABLE IF NOT EXISTS api_token (
         id INTEGER PRIMARY KEY,
-        name VARCHAR(40) COLLATE NOCASE NOT NULL UNIQUE,
+        name VARCHAR(40) NOT NULL UNIQUE,
         token_hash VARCHAR(64) NOT NULL UNIQUE,
         prefix VARCHAR(16) NOT NULL,
         permissions TEXT NOT NULL DEFAULT '{}',
-        act_as_members BOOLEAN NOT NULL DEFAULT 0,
-        allow_delete BOOLEAN NOT NULL DEFAULT 0,
+        act_as_members BOOLEAN NOT NULL DEFAULT FALSE,
+        allow_delete BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMP,
         last_used_at TIMESTAMP,
         revoked_at TIMESTAMP
@@ -130,12 +134,12 @@ LATE_COLUMNS = [
     ('recurring_reminder', 'unit', 'TEXT', None),
     ('recurring_reminder', 'anchor_day', 'INTEGER', None),
     # API tables (app/api): a table left by an unreleased earlier layout gets the columns it lacks
-    ('api_token', 'name', 'VARCHAR(40) COLLATE NOCASE', None),
+    ('api_token', 'name', 'VARCHAR(40)', None),
     ('api_token', 'token_hash', 'VARCHAR(64)', None),
     ('api_token', 'prefix', "VARCHAR(16) NOT NULL DEFAULT ''", None),
     ('api_token', 'permissions', "TEXT NOT NULL DEFAULT '{}'", None),
-    ('api_token', 'act_as_members', 'BOOLEAN NOT NULL DEFAULT 0', None),
-    ('api_token', 'allow_delete', 'BOOLEAN NOT NULL DEFAULT 0', None),
+    ('api_token', 'act_as_members', 'BOOLEAN NOT NULL DEFAULT FALSE', None),
+    ('api_token', 'allow_delete', 'BOOLEAN NOT NULL DEFAULT FALSE', None),
     ('api_token', 'created_at', 'TIMESTAMP', None),
     ('api_token', 'last_used_at', 'TIMESTAMP', None),
     ('api_token', 'revoked_at', 'TIMESTAMP', None),
@@ -157,24 +161,58 @@ LATE_COLUMNS = [
 ]
 
 
-def has_column(cur, table: str, column: str) -> bool:
-    cur.execute(f"PRAGMA table_info({table})")
-    return any(row[1] == column for row in cur.fetchall())
+def _dialect_name(conn) -> str:
+    return conn.dialect.name
 
 
-def ensure_column(cur, table: str, column: str, type_spec: str, default=None) -> None:
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _type_spec(type_spec: str, dialect: str) -> str:
+    """Normalise column/table type fragments for the active dialect."""
+    if dialect != 'postgresql':
+        return type_spec
+    return (
+        type_spec
+        .replace(' COLLATE NOCASE', '')
+        .replace('DATETIME', 'TIMESTAMP')
+    )
+
+
+def has_column(conn, table: str, column: str) -> bool:
+    dialect = _dialect_name(conn)
+    if dialect == 'postgresql':
+        row = conn.execute(text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = :table AND column_name = :column"
+        ), {'table': table, 'column': column}).fetchone()
+        return row is not None
+    rows = conn.execute(text(f'PRAGMA table_info({_quote_ident(table)})')).fetchall()
+    return any(row[1] == column for row in rows)
+
+
+def ensure_column(conn, table: str, column: str, type_spec: str, default=None) -> None:
     """Add ``column`` to ``table`` if it is missing, then backfill ``default`` into existing rows."""
-    if has_column(cur, table, column):
+    if has_column(conn, table, column):
         return
-    cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_spec}")
+    dialect = _dialect_name(conn)
+    spec = _type_spec(type_spec, dialect)
+    conn.execute(text(f'ALTER TABLE {_quote_ident(table)} ADD COLUMN {_quote_ident(column)} {spec}'))
     if default is not None:
-        cur.execute(f"UPDATE {table} SET {column}=? WHERE {column} IS NULL", (default,))
+        conn.execute(
+            text(f'UPDATE {_quote_ident(table)} SET {_quote_ident(column)} = :default '
+                 f'WHERE {_quote_ident(column)} IS NULL'),
+            {'default': default},
+        )
 
 
 def _stored_time(value):
-    """A timestamp as SQLite holds it, as the shared trash's copies hold it (ISO, "T" between date and time)."""
+    """A timestamp as stored, as the shared trash's copies hold it (ISO, "T" between date and time)."""
     if isinstance(value, str) and len(value) > 10 and value[10] == ' ':
         return value[:10] + 'T' + value[11:]
+    if isinstance(value, datetime):
+        return value.isoformat()
     return value
 
 
@@ -184,30 +222,59 @@ def _is_timestamp(declared_type: str) -> bool:
     return 'DATETIME' in declared or 'TIMESTAMP' in declared
 
 
-def _parse_time(value: str) -> datetime:
+def _parse_time(value) -> datetime:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
     return datetime.fromisoformat(str(value).replace(' ', 'T', 1))
 
 
-def move_reminder_trash(cur, now: datetime | None = None) -> int:
+def _table_columns(conn, table: str) -> list[tuple[str, str]]:
+    """Return [(name, declared_type), ...] for ``table``."""
+    dialect = _dialect_name(conn)
+    if dialect == 'postgresql':
+        rows = conn.execute(text(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = :table "
+            "ORDER BY ordinal_position"
+        ), {'table': table}).fetchall()
+        return [(row[0], row[1] or '') for row in rows]
+    rows = conn.execute(text(f'PRAGMA table_info({_quote_ident(table)})')).fetchall()
+    return [(row[1], row[2] or '') for row in rows]
+
+
+def has_autoincrement(conn, table: str) -> bool:
+    """SQLite-only: True when the table was rebuilt with AUTOINCREMENT. Always True on PostgreSQL."""
+    if _dialect_name(conn) != 'sqlite':
+        return True
+    row = conn.execute(
+        text("SELECT sql FROM sqlite_master WHERE type='table' AND name=:table"),
+        {'table': table},
+    ).fetchone()
+    return bool(row and row[0] and 'AUTOINCREMENT' in row[0].upper())
+
+
+def move_reminder_trash(conn, now: datetime | None = None) -> int:
     """Move reminders in the calendar's old trash (deleted_at set) into the shared trash, then off the calendar.
 
     Each keeps the time it was deleted and leaves the trash 7 days after it, as before. Ones already older
     than that are deleted, as the old trash would have done. Nobody recorded who deleted them.
     """
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    if not has_autoincrement(cur, 'reminder'):
+    if not has_autoincrement(conn, 'reminder'):
         # Removing rows first would free their ids; wait until the table has AUTOINCREMENT (next start)
         log.warning('Old reminder trash left in place until the reminder table has AUTOINCREMENT')
         return 0
-    cur.execute("PRAGMA table_info(reminder)")
-    columns = cur.fetchall()
-    names = [row[1] for row in columns]
-    timestamps = {row[1] for row in columns if _is_timestamp(row[2])}
+    columns = _table_columns(conn, 'reminder')
+    names = [name for name, _type in columns]
+    timestamps = {name for name, declared in columns if _is_timestamp(declared)}
     if 'deleted_at' not in names:
         return 0
-    cur.execute(f"SELECT {', '.join(names)} FROM reminder WHERE deleted_at IS NOT NULL")
+    cols_sql = ', '.join(_quote_ident(name) for name in names)
+    rows = conn.execute(
+        text(f'SELECT {cols_sql} FROM reminder WHERE deleted_at IS NOT NULL')
+    ).fetchall()
     moved = 0
-    for values in cur.fetchall():
+    for values in rows:
         row = dict(zip(names, values))
         try:
             deleted_at = _parse_time(row['deleted_at'])
@@ -215,7 +282,6 @@ def move_reminder_trash(cur, now: datetime | None = None) -> int:
             deleted_at = now
         expires_at = deleted_at + timedelta(days=TRASH_RETENTION_DAYS)
         if expires_at > now:
-            # Only timestamps change form; text such as a title or a name is copied exactly
             data = {name: _stored_time(value) if name in timestamps else value for name, value in row.items()}
             data['deleted_at'] = None
             for flag in ('all_day',):
@@ -224,28 +290,40 @@ def move_reminder_trash(cur, now: datetime | None = None) -> int:
             day = str(row.get('start_date') or row.get('date') or '')[:10]
             title = str(row.get('title') or '')
             label = f'{title} ({day})' if day else title
-            cur.execute(
+            conn.execute(text(
                 "INSERT INTO undo_stash (token, kind, payload, expires_at, module, label, owner, deleted_by, deleted_at, record_id) "
-                "VALUES (?, 'reminder', ?, ?, 'reminders', ?, ?, '', ?, ?)",
-                (secrets.token_hex(16), json.dumps({'row': data}), expires_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
-                 label[:256], str(row.get('creator') or ''), deleted_at.strftime('%Y-%m-%d %H:%M:%S.%f'), row['id']))
+                "VALUES (:token, 'reminder', :payload, :expires_at, 'reminders', :label, :owner, '', :deleted_at, :record_id)"
+            ), {
+                'token': secrets.token_hex(16),
+                'payload': json.dumps({'row': data}, default=str),
+                'expires_at': expires_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
+                'label': label[:256],
+                'owner': str(row.get('creator') or ''),
+                'deleted_at': deleted_at.strftime('%Y-%m-%d %H:%M:%S.%f'),
+                'record_id': row['id'],
+            })
             moved += 1
-        cur.execute("DELETE FROM reminder WHERE id=?", (row['id'],))
+        conn.execute(text('DELETE FROM reminder WHERE id = :id'), {'id': row['id']})
     return moved
 
 
-def fill_trash_record_ids(cur) -> int:
+def fill_trash_record_ids(conn) -> int:
     """Note which record each trash entry holds, for entries made before record_id existed."""
-    cur.execute("SELECT id, payload FROM undo_stash WHERE module IS NOT NULL AND record_id IS NULL")
+    rows = conn.execute(text(
+        "SELECT id, payload FROM undo_stash WHERE module IS NOT NULL AND record_id IS NULL"
+    )).fetchall()
     filled = 0
-    for stash_id, payload in cur.fetchall():
+    for stash_id, payload in rows:
         try:
             data = json.loads(payload or '{}')
         except ValueError:
             continue
         record = data.get('row') or data.get('rule') or {}
         if isinstance(record, dict) and isinstance(record.get('id'), int):
-            cur.execute("UPDATE undo_stash SET record_id=? WHERE id=?", (record['id'], stash_id))
+            conn.execute(
+                text('UPDATE undo_stash SET record_id = :record_id WHERE id = :id'),
+                {'record_id': record['id'], 'id': stash_id},
+            )
             filled += 1
     return filled
 
@@ -269,14 +347,16 @@ AUTOINCREMENT_TABLES = {
 _TRASHED_CHILDREN = {('chore_rule', 'chores'): 'chore', ('expense_rule', 'entries'): 'expense_entry'}
 
 
-def _ids_held_in_trash(cur) -> dict:
+def _ids_held_in_trash(conn) -> dict:
     """{table: highest id held by a trash entry}, so a rebuilt table never hands those ids out again."""
     held: dict = {}
-    if not has_column(cur, 'undo_stash', 'module'):
+    if not has_column(conn, 'undo_stash', 'module'):
         return held
     kind_tables = {kind: table for table, kinds in AUTOINCREMENT_TABLES.items() for kind in kinds}
-    cur.execute("SELECT kind, payload FROM undo_stash WHERE module IS NOT NULL")
-    for kind, payload in cur.fetchall():
+    rows = conn.execute(text(
+        "SELECT kind, payload FROM undo_stash WHERE module IS NOT NULL"
+    )).fetchall()
+    for kind, payload in rows:
         try:
             data = json.loads(payload or '{}')
         except ValueError:
@@ -294,29 +374,19 @@ def _ids_held_in_trash(cur) -> dict:
     return held
 
 
-def has_autoincrement(cur, table: str) -> bool:
-    cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
-    row = cur.fetchone()
-    return bool(row and row[0] and 'AUTOINCREMENT' in row[0].upper())
-
-
-def _quote(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
 def use_autoincrement(conn, table: str, held_id: int = 0) -> bool:
-    """Rebuild ``table`` with "id INTEGER PRIMARY KEY AUTOINCREMENT", keeping every column, value, default,
-    foreign key, unique constraint and index (SQLite's documented way to change a table's definition).
-
-    The id counter starts past the highest id in the table and ``held_id`` (an id in the trash). Does
-    nothing for a missing table or one that already has AUTOINCREMENT. All or nothing: one transaction.
-    Returns True when the table was rebuilt.
-    """
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,))
-    if cur.fetchone() is None or has_autoincrement(cur, table):
+    """Rebuild a SQLite ``table`` with AUTOINCREMENT. No-op on PostgreSQL (sequences already skip used ids)."""
+    if _dialect_name(conn) != 'sqlite':
         return False
-    cur.execute(f"PRAGMA table_info({_quote(table)})")
+    # Keep the historical SQLite rebuild path for tests that still open a temp file.
+    import sqlite3 as _sqlite3
+
+    raw = conn.connection.dbapi_connection
+    cur = raw.cursor()
+    cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,))
+    if cur.fetchone() is None or has_autoincrement(conn, table):
+        return False
+    cur.execute(f'PRAGMA table_info({_quote_ident(table)})')
     columns = cur.fetchall()
     keys = [c for c in columns if c[5]]
     if len(keys) != 1 or keys[0][1] != 'id' or 'INT' not in (keys[0][2] or '').upper():
@@ -325,29 +395,29 @@ def use_autoincrement(conn, table: str, held_id: int = 0) -> bool:
     definitions = []
     for _cid, name, type_, notnull, default, pk in columns:
         if pk:
-            definitions.append(f'{_quote(name)} INTEGER PRIMARY KEY AUTOINCREMENT')
+            definitions.append(f'{_quote_ident(name)} INTEGER PRIMARY KEY AUTOINCREMENT')
             continue
-        column = f'{_quote(name)} {type_ or ""}'.rstrip()
+        column = f'{_quote_ident(name)} {type_ or ""}'.rstrip()
         if notnull:
             column += ' NOT NULL'
         if default is not None:
             column += f' DEFAULT {default}'
         definitions.append(column)
-    cur.execute(f"PRAGMA index_list({_quote(table)})")
+    cur.execute(f'PRAGMA index_list({_quote_ident(table)})')
     for _seq, index_name, unique, origin, _partial in cur.fetchall():
         if unique and origin == 'u':
-            cur.execute(f"PRAGMA index_info({_quote(index_name)})")
-            names = ', '.join(_quote(r[2]) for r in sorted(cur.fetchall()))
+            cur.execute(f'PRAGMA index_info({_quote_ident(index_name)})')
+            names = ', '.join(_quote_ident(r[2]) for r in sorted(cur.fetchall()))
             definitions.append(f'UNIQUE ({names})')
-    cur.execute(f"PRAGMA foreign_key_list({_quote(table)})")
+    cur.execute(f'PRAGMA foreign_key_list({_quote_ident(table)})')
     foreign: dict = {}
     for fk_id, _seq, ref_table, from_col, to_col, on_update, on_delete, _match in cur.fetchall():
         entry = foreign.setdefault(fk_id, {'table': ref_table, 'from': [], 'to': [], 'update': on_update, 'delete': on_delete})
         entry['from'].append(from_col)
         entry['to'].append(to_col)
     for fk in foreign.values():
-        clause = (f"FOREIGN KEY ({', '.join(_quote(c) for c in fk['from'])}) REFERENCES {_quote(fk['table'])}"
-                  + (f" ({', '.join(_quote(c) for c in fk['to'] if c)})" if any(fk['to']) else ''))
+        clause = (f"FOREIGN KEY ({', '.join(_quote_ident(c) for c in fk['from'])}) REFERENCES {_quote_ident(fk['table'])}"
+                  + (f" ({', '.join(_quote_ident(c) for c in fk['to'] if c)})" if any(fk['to']) else ''))
         if fk['update'] and fk['update'] != 'NO ACTION':
             clause += f" ON UPDATE {fk['update']}"
         if fk['delete'] and fk['delete'] != 'NO ACTION':
@@ -355,8 +425,8 @@ def use_autoincrement(conn, table: str, held_id: int = 0) -> bool:
         definitions.append(clause)
     cur.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL", (table,))
     indexes = [r[0] for r in cur.fetchall()]
-    names = ', '.join(_quote(c[1]) for c in columns)
-    new = _quote(table + '__autoincrement')
+    names = ', '.join(_quote_ident(c[1]) for c in columns)
+    new = _quote_ident(table + '__autoincrement')
     conn.commit()
     cur.execute('PRAGMA foreign_keys')
     foreign_keys_on = bool(cur.fetchone()[0])
@@ -365,21 +435,21 @@ def use_autoincrement(conn, table: str, held_id: int = 0) -> bool:
     try:
         cur.execute('BEGIN IMMEDIATE')
         cur.execute(f"CREATE TABLE {new} ({', '.join(definitions)})")
-        cur.execute(f"INSERT INTO {new} ({names}) SELECT {names} FROM {_quote(table)}")
-        cur.execute(f"DROP TABLE {_quote(table)}")
-        cur.execute(f"ALTER TABLE {new} RENAME TO {_quote(table)}")
+        cur.execute(f"INSERT INTO {new} ({names}) SELECT {names} FROM {_quote_ident(table)}")
+        cur.execute(f"DROP TABLE {_quote_ident(table)}")
+        cur.execute(f"ALTER TABLE {new} RENAME TO {_quote_ident(table)}")
         for sql in indexes:
             cur.execute(sql)
-        cur.execute(f"SELECT COALESCE(MAX(id), 0) FROM {_quote(table)}")
+        cur.execute(f"SELECT COALESCE(MAX(id), 0) FROM {_quote_ident(table)}")
         start = max(cur.fetchone()[0], held_id or 0)
         cur.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
         cur.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, start))
-        cur.execute(f"PRAGMA foreign_key_check({_quote(table)})")
+        cur.execute(f"PRAGMA foreign_key_check({_quote_ident(table)})")
         if cur.fetchall():
-            raise sqlite3.IntegrityError(f'foreign key check failed after rebuilding {table}')
-        conn.commit()
+            raise _sqlite3.IntegrityError(f'foreign key check failed after rebuilding {table}')
+        raw.commit()
     except Exception:
-        conn.rollback()
+        raw.rollback()
         raise
     finally:
         if foreign_keys_on:
@@ -387,28 +457,30 @@ def use_autoincrement(conn, table: str, held_id: int = 0) -> bool:
     return True
 
 
-def purge_expired_stashes(cur, now: datetime | None = None) -> int:
+def purge_expired_stashes(conn, now: datetime | None = None) -> int:
     """Delete undo stashes and trash entries whose time is up."""
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    cur.execute("DELETE FROM undo_stash WHERE expires_at < ?", (now.strftime('%Y-%m-%d %H:%M:%S.%f'),))
-    return cur.rowcount
+    result = conn.execute(
+        text('DELETE FROM undo_stash WHERE expires_at < :now'),
+        {'now': now.strftime('%Y-%m-%d %H:%M:%S.%f')},
+    )
+    return result.rowcount or 0
 
 
-def fail_interrupted_downloads(cur) -> int:
+def fail_interrupted_downloads(conn) -> int:
     """Downloads run in a thread of the app, so one still pending at startup was cut off by a restart."""
-    cur.execute("UPDATE media SET status='error', progress=NULL WHERE status='pending'")
-    return cur.rowcount
+    result = conn.execute(text("UPDATE media SET status='error', progress=NULL WHERE status='pending'"))
+    return result.rowcount or 0
 
 
-def remove_leftover_pdf_originals(cur, pdf_dir: str) -> list:
+def remove_leftover_pdf_originals(conn, pdf_dir: str) -> list:
     """Delete the uncompressed PDFs that older versions kept next to each compressed one.
 
     A file goes only when a row names it as its upload, that row's compressed file is on
     disk, and no row serves that name as its compressed file. Nothing matches on a later
     start, so this is safe to run every time.
     """
-    cur.execute("SELECT filename, compressed_path FROM pdf")
-    rows = cur.fetchall()
+    rows = conn.execute(text('SELECT filename, compressed_path FROM pdf')).fetchall()
     served = {compressed for _filename, compressed in rows if compressed}
     removed = []
     for filename, compressed in rows:
@@ -426,6 +498,19 @@ def remove_leftover_pdf_originals(cur, pdf_dir: str) -> list:
     return removed
 
 
+def fill_missing_recurring_expense_uids(conn) -> int:
+    """Give recurring expenses a uid when older rows lack one."""
+    rows = conn.execute(text(
+        "SELECT id FROM recurring_expense WHERE uid IS NULL OR uid = ''"
+    )).fetchall()
+    for (row_id,) in rows:
+        conn.execute(
+            text('UPDATE recurring_expense SET uid = :uid WHERE id = :id'),
+            {'uid': secrets.token_hex(16), 'id': row_id},
+        )
+    return len(rows)
+
+
 def _step(conn, description: str, fn, *args) -> bool:
     try:
         fn(*args)
@@ -437,58 +522,78 @@ def _step(conn, description: str, fn, *args) -> bool:
         return False
 
 
-def run(db_path: str, pdf_dir: str | None = None) -> bool:
-    """Bring the SQLite database at ``db_path`` up to date. Returns True if every step succeeded."""
+def run(engine, pdf_dir: str | None = None) -> bool:
+    """Bring the database behind ``engine`` up to date. Returns True if every step succeeded.
+
+    ``engine`` is a SQLAlchemy Engine (the one Flask-SQLAlchemy already opened). A filesystem
+    path string is still accepted for older tests that open a temporary SQLite file.
+    """
+    owns_engine = False
+    if isinstance(engine, str):
+        from sqlalchemy import create_engine
+        engine = create_engine('sqlite:///' + engine)
+        owns_engine = True
     try:
-        conn = sqlite3.connect(db_path)
+        conn = engine.connect()
     except Exception:
-        log.exception('Could not open %s to upgrade it', db_path)
+        log.exception('Could not open the database to upgrade it')
+        if owns_engine:
+            engine.dispose()
         return False
     ok = True
     try:
-        cur = conn.cursor()
         for table, column, type_spec, default in COLUMNS:
-            ok &= _step(conn, f'add {table}.{column}', ensure_column, cur, table, column, type_spec, default)
-        ok &= _step(conn, 'mark interrupted downloads as failed', fail_interrupted_downloads, cur)
-        ok &= _step(conn, 'backfill reminder start_date', cur.execute,
-                    "UPDATE reminder SET start_date=date WHERE start_date IS NULL AND date IS NOT NULL")
-        ok &= _step(conn, 'backfill reminder start_time', cur.execute,
-                    "UPDATE reminder SET start_time=time WHERE start_time IS NULL AND time IS NOT NULL")
+            ok &= _step(conn, f'add {table}.{column}', ensure_column, conn, table, column, type_spec, default)
+        ok &= _step(conn, 'mark interrupted downloads as failed', fail_interrupted_downloads, conn)
+        ok &= _step(conn, 'backfill reminder start_date', conn.execute,
+                    text("UPDATE reminder SET start_date = date WHERE start_date IS NULL AND date IS NOT NULL"))
+        ok &= _step(conn, 'backfill reminder start_time', conn.execute,
+                    text("UPDATE reminder SET start_time = time WHERE start_time IS NULL AND time IS NOT NULL"))
+        dialect = _dialect_name(conn)
         for sql in TABLES:
             name = sql.split('EXISTS', 1)[1].split('(', 1)[0].strip()
-            ok &= _step(conn, f'create table {name}', cur.execute, sql)
+            ok &= _step(conn, f'create table {name}', conn.execute, text(_type_spec(sql, dialect)))
         for table, column, type_spec, default in LATE_COLUMNS:
-            ok &= _step(conn, f'add {table}.{column}', ensure_column, cur, table, column, type_spec, default)
+            ok &= _step(conn, f'add {table}.{column}', ensure_column, conn, table, column, type_spec, default)
         for frequency, unit in (('daily', 'day'), ('weekly', 'week'), ('monthly', 'month')):
-            ok &= _step(conn, f'backfill recurring_reminder unit for {frequency}', cur.execute,
-                        "UPDATE recurring_reminder SET unit=? WHERE (unit IS NULL OR unit='') AND frequency=?",
-                        (unit, frequency))
+            ok &= _step(
+                conn,
+                f'backfill recurring_reminder unit for {frequency}',
+                conn.execute,
+                text(
+                    "UPDATE recurring_reminder SET unit = :unit "
+                    "WHERE (unit IS NULL OR unit = '') AND frequency = :frequency"
+                ),
+                {'unit': unit, 'frequency': frequency},
+            )
         # Anything else is scheduled monthly by the app's legacy fallback, so store that
-        ok &= _step(conn, 'default recurring_reminder unit', cur.execute,
-                    "UPDATE recurring_reminder SET unit='month' WHERE unit IS NULL OR unit=''")
-        ok &= _step(conn, 'give recurring expenses a uid', cur.execute,
-                    "UPDATE recurring_expense SET uid=lower(hex(randomblob(16))) WHERE uid IS NULL OR uid=''")
-        ok &= _step(conn, 'note which record each trash entry holds', fill_trash_record_ids, cur)
+        ok &= _step(conn, 'default recurring_reminder unit', conn.execute,
+                    text("UPDATE recurring_reminder SET unit = 'month' WHERE unit IS NULL OR unit = ''"))
+        ok &= _step(conn, 'give recurring expenses a uid', fill_missing_recurring_expense_uids, conn)
+        ok &= _step(conn, 'note which record each trash entry holds', fill_trash_record_ids, conn)
         held = {}
         try:
-            held = _ids_held_in_trash(cur)
+            held = _ids_held_in_trash(conn)
         except Exception:
             log.exception('Could not read which ids the trash holds')
-        # AUTOINCREMENT first, while every row is still there: its counter is saved in the file at once,
-        # so ids of rows removed below (old trashed reminders past their 7 days) are never handed out
-        # again, even if the upgrade stops half way and runs again
-        for table in AUTOINCREMENT_TABLES:
-            try:
-                use_autoincrement(conn, table, held.get(table, 0))
-            except Exception:
-                ok = False
-                log.exception('Database upgrade step failed: AUTOINCREMENT for %s', table)
-        ok &= _step(conn, 'move trashed reminders to the shared trash', move_reminder_trash, cur)
-        ok &= _step(conn, 'purge expired trash', purge_expired_stashes, cur)
+        # SQLite only: rebuild trashable tables with AUTOINCREMENT so deleted ids are never reused
+        if dialect == 'sqlite':
+            for table in AUTOINCREMENT_TABLES:
+                try:
+                    use_autoincrement(conn, table, held.get(table, 0))
+                    conn.commit()
+                except Exception:
+                    ok = False
+                    conn.rollback()
+                    log.exception('Database upgrade step failed: AUTOINCREMENT for %s', table)
+        ok &= _step(conn, 'move trashed reminders to the shared trash', move_reminder_trash, conn)
+        ok &= _step(conn, 'purge expired trash', purge_expired_stashes, conn)
         if pdf_dir and os.path.isdir(pdf_dir):
-            ok &= _step(conn, 'remove leftover PDF originals', remove_leftover_pdf_originals, cur, pdf_dir)
+            ok &= _step(conn, 'remove leftover PDF originals', remove_leftover_pdf_originals, conn, pdf_dir)
     finally:
         conn.close()
+        if owns_engine:
+            engine.dispose()
     if not ok:
         log.warning('Some database upgrade steps failed; see the errors above. The app will keep running.')
     return ok

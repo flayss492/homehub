@@ -33,8 +33,9 @@ def parse_split(raw):
         return mode, weights
     return 'equal', {}
 
-# Tables with a trash: SQLite never hands out an id twice (AUTOINCREMENT), so an id seen by a client or
-# held by a trash entry can never come to mean another record, even after the entry is deleted for good
+# Tables with a trash: ids must never be reused after a delete, so an id seen by a client or held by a
+# trash entry can never come to mean another record. On SQLite this forces AUTOINCREMENT; PostgreSQL
+# sequences already skip used values.
 TRASHABLE = {'sqlite_autoincrement': True}
 
 
@@ -322,7 +323,12 @@ class ApiToken(db.Model):
     """A token for the JSON API (/api/v1/). Only a SHA-256 fingerprint of the token is kept."""
     __tablename__ = 'api_token'
     id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(40, collation='NOCASE'), unique=True, nullable=False)
+    # NOCASE is SQLite-only; PostgreSQL compares names case-sensitively
+    name = db.Column(
+        db.String(40).with_variant(db.String(40, collation='NOCASE'), 'sqlite'),
+        unique=True,
+        nullable=False,
+    )
     token_hash = db.Column(db.String(64), unique=True, nullable=False)
     # The first characters of the token, to recognise it in the list
     prefix = db.Column(db.String(16), nullable=False)

@@ -300,7 +300,8 @@ def _restore(source: str, name: str):
                 backup.remove_quietly(path)
         p = backup.paths()
         if 'database' in parts:
-            migrations.run(p['db'], pdf_dir=p['pdfs'])
+            from .. import db
+            migrations.run(db.engine, pdf_dir=p['pdfs'])
         backup.jobs.needs_restart = True
         return {
             'safety_backup': os.path.basename(result['safety_backup']) if result['safety_backup'] else None,
