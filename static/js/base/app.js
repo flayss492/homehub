@@ -127,8 +127,24 @@
             };
         }
         // Ensure a username is stored in localStorage; initialize after DOM is ready
-        document.addEventListener('DOMContentLoaded', function(){
+        document.addEventListener('DOMContentLoaded', async function(){
+
+            if (window.HomeHubTelegramAuthReady) {
+                const authOk = await window.HomeHubTelegramAuthReady;
+        
+                if (window.HomeHubTelegramAuthRequired && !authOk) {
+                    document.body.innerHTML = `
+                        <main style="padding:40px;text-align:center">
+                            <h2>Telegram authentication failed</h2>
+                            <p>Open HomeHub from the Telegram bot.</p>
+                        </main>
+                    `;
+                    return;
+                }
+            }
             const switcher = document.getElementById('userSwitcher');
+            const telegramLocked =
+                window.HomeHubTelegramAuthenticated === true;
             if (switcher){
                 const familyEl = document.getElementById('familyData');
                 let family = [];
@@ -141,6 +157,15 @@
                     opt.value = u; opt.textContent = u;
                     switcher.appendChild(opt);
                 });
+                if (telegramLocked) {
+                    switcher.disabled = true;
+                
+                    const userChip = switcher.closest('.user-chip');
+                
+                    if (userChip) {
+                        userChip.classList.add('hidden');
+                    }
+                }
                 const existing = localStorage.getItem('username');
                 // Opened with ?user= naming the admin: ask for the admin password first (see base.html)
                 const pending = window.HomeHubAdmin.pendingUser;
@@ -156,7 +181,8 @@
                         else if (!localStorage.getItem('username')) showUserSelectModal(users);
                     });
                 }
-                switcher.addEventListener('change', async function(){
+                if (!telegramLocked) {
+                    switcher.addEventListener('change', async function(){
                     const admin = window.HomeHubAdmin;
                     if (admin.needsPassword(this.value)){
                         const target = this.value;
@@ -176,7 +202,8 @@
                     applyUserContext();
                     // Notify page-level listeners to update UI without refresh
                     document.dispatchEvent(new CustomEvent('user-switched', { detail: { user: this.value }}));
-                });
+                    });
+                }
             }
             renderWelcome();
             applyUserContext();
@@ -229,9 +256,21 @@
             const d = new Date();
             const ds = d.toLocaleString(window.I18N.locale);
             const welcome = document.getElementById('welcome');
-            if (welcome) welcome.textContent = name ? t('Welcome, {name}! — {date}', { name: name, date: ds }) : ds;
+        
+            if (welcome) {
+                if (window.HomeHubTelegramAuthenticated && name) {
+                    welcome.textContent = `${name}, добро пожаловать в Lavrik home!`;
+                } else {
+                    welcome.textContent = name
+                        ? t('Welcome, {name}! — {date}', { name: name, date: ds })
+                        : ds;
+                }
+            }
+        
             const avatar = document.getElementById('userAvatar');
-            if (avatar) avatar.textContent = (name || '?').trim().charAt(0).toUpperCase();
+            if (avatar) {
+                avatar.textContent = (name || '?').trim().charAt(0).toUpperCase();
+            }
         }
         function applyUserContext(){
             const current = localStorage.getItem('username') || '';
@@ -269,4 +308,3 @@
             }
         }
         // renderWelcome/applyUserContext are invoked from DOMContentLoaded
-    
