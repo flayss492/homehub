@@ -1,28 +1,23 @@
-
-import aiosqlite
-from app.config import DB_PATH
 from datetime import datetime, timezone
+
+from app.database.db import get_pool
 
 
 async def get_discount_cards(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT id, shop_name
-            FROM discount_cards
-            WHERE user_id = ?
-            ORDER BY shop_name COLLATE NOCASE
-        """, (user_id,))
-        return await cursor.fetchall()
+    return await get_pool().fetch("""
+        SELECT id, shop_name
+        FROM discount_cards
+        WHERE user_id = $1
+        ORDER BY LOWER(shop_name)
+    """, user_id)
 
 
 async def get_discount_card(card_id: int, user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT shop_name, photo_path
-            FROM discount_cards
-            WHERE id = ? AND user_id = ?
-        """, (card_id, user_id))
-        return await cursor.fetchone()
+    return await get_pool().fetchrow("""
+        SELECT shop_name, photo_path
+        FROM discount_cards
+        WHERE id = $1 AND user_id = $2
+    """, card_id, user_id)
 
 
 async def save_discount_card(
@@ -30,31 +25,23 @@ async def save_discount_card(
     shop_name: str,
     photo_path: str
 ):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT photo_path
-            FROM discount_cards
-            WHERE user_id = ? AND shop_name = ?
-        """, (user_id, shop_name))
-        old_record = await cursor.fetchone()
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            old_path = await conn.fetchval("""
+                SELECT photo_path
+                FROM discount_cards
+                WHERE user_id = $1 AND LOWER(shop_name) = LOWER($2)
+            """, user_id, shop_name)
 
-        old_path = old_record[0] if old_record else None
+            await conn.execute("""
+                INSERT INTO discount_cards (
+                    user_id, shop_name, photo_path, created_at
+                )
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id, LOWER(shop_name))
+                DO UPDATE SET
+                    photo_path = EXCLUDED.photo_path,
+                    created_at = EXCLUDED.created_at
+            """, user_id, shop_name, photo_path, datetime.now(timezone.utc))
 
-        await db.execute("""
-            INSERT INTO discount_cards (
-                user_id, shop_name, photo_path, created_at
-            )
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, shop_name)
-            DO UPDATE SET
-                photo_path = excluded.photo_path,
-                created_at = excluded.created_at
-        """, (
-            user_id,
-            shop_name,
-            photo_path,
-            datetime.now(timezone.utc).isoformat()
-        ))
-
-        await db.commit()
-        return old_path
+    return old_path

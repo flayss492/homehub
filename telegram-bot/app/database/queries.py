@@ -1,8 +1,6 @@
-import aiosqlite
-
 from datetime import datetime
 
-from app.config import DB_PATH
+from app.database.db import get_pool
 
 
 async def add_expense(
@@ -11,24 +9,10 @@ async def add_expense(
     amount: int,
     created_at: datetime
 ):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO expenses (
-                user_id,
-                category,
-                amount,
-                created_at
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            user_id,
-            category,
-            amount,
-            created_at.isoformat()
-        ))
-
-        await db.commit()
-
+    await get_pool().execute("""
+        INSERT INTO expenses (user_id, category, amount, created_at)
+        VALUES ($1, $2, $3, $4)
+    """, user_id, category, amount, created_at)
 
 
 async def get_expenses(
@@ -36,59 +20,26 @@ async def get_expenses(
     start: datetime,
     end: datetime
 ):
-    async with aiosqlite.connect(DB_PATH) as db:
+    return await get_pool().fetch("""
+        SELECT category, SUM(amount)
+        FROM expenses
+        WHERE ($1::bigint IS NULL OR user_id = $1)
+            AND created_at >= $2
+            AND created_at < $3
+        GROUP BY category
+        ORDER BY SUM(amount) DESC
+    """, user_id, start, end)
 
-        if user_id is None:
-            cursor = await db.execute("""
-                SELECT
-                    category,
-                    SUM(amount)
-                FROM expenses
-                WHERE created_at >= ?
-                    AND created_at < ?
-                GROUP BY category
-                ORDER BY SUM(amount) DESC
-            """, (
-                start.isoformat(),
-                end.isoformat()
-            ))
-
-        else:
-            cursor = await db.execute("""
-                SELECT
-                    category,
-                    SUM(amount)
-                FROM expenses
-                WHERE user_id = ?
-                    AND created_at >= ?
-                    AND created_at < ?
-                GROUP BY category
-                ORDER BY SUM(amount) DESC
-            """, (
-                user_id,
-                start.isoformat(),
-                end.isoformat()
-            ))
-
-        return await cursor.fetchall()
 
 async def get_user_expenses(
     start: datetime,
     end: datetime
 ):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT
-                user_id,
-                SUM(amount) AS total
-            FROM expenses
-            WHERE created_at >= ?
-                AND created_at < ?
-            GROUP BY user_id
-            ORDER BY total DESC
-        """, (
-            start.isoformat(),
-            end.isoformat()
-        ))
-
-        return await cursor.fetchall()
+    return await get_pool().fetch("""
+        SELECT user_id, SUM(amount) AS total
+        FROM expenses
+        WHERE created_at >= $1
+            AND created_at < $2
+        GROUP BY user_id
+        ORDER BY total DESC
+    """, start, end)
