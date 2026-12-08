@@ -16,3 +16,24 @@ services:
       - SECRET_KEY=${SECRET_KEY:-} # optional, from .env; left empty, a key is generated once and kept in data/secret_key
       #- TZ=Asia/Kolkata # optional; your timezone for due dates and recurring items (default UTC)
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+
+  postgres:
+    container_name: homehub-postgres
+    image: postgres:16-alpine
+    restart: unless-stopped
+    ports:
+      - "10.200.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: homehub
+      POSTGRES_USER: homehub_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U homehub_app -d homehub"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
